@@ -307,23 +307,13 @@ export async function startProxy(
             body.messages = merged;
           }
 
-          // Trim to fit Cursor's gRPC ~18k byte request limit.
-          // Large system prompts (e.g. from coding agents) and many verbose tool
-          // definitions together exceed the limit and cause resource_exhausted errors.
-          if (Array.isArray(body.tools)) {
-            body.tools = body.tools.slice(0, 8);
-            for (const tool of body.tools) {
-              if (tool.function?.description && tool.function.description.length > 200) {
-                tool.function.description = tool.function.description.slice(0, 200);
-              }
-            }
-          }
-          if (Array.isArray(body.messages)) {
-            for (const msg of body.messages) {
-              if (msg.role === "system" && typeof msg.content === "string" && msg.content.length > 3000) {
-                msg.content = msg.content.slice(0, 3000);
-              }
-            }
+          // Keep the proxy's conservative input limits without dropping client data.
+          const limitError = getChatLimitError(body);
+          if (limitError) {
+            return Response.json(
+              { error: { message: limitError, type: "invalid_request_error" } },
+              { status: 413 },
+            );
           }
 
           const accessToken = await getAccessToken();
@@ -363,6 +353,26 @@ export function stopProxy(): void {
 }
 
 // --- Chat Completion Handler ---
+
+function getChatLimitError(body: ChatCompletionRequest): string | undefined {
+  if (Array.isArray(body.tools)) {
+    if (body.tools.length > 8) return "This proxy accepts at most eight tools";
+    for (const tool of body.tools) {
+      const description = tool.function?.description;
+      if (description && Buffer.byteLength(description, "utf8") > 200) {
+        return "Tool descriptions may contain at most 200 UTF-8 bytes";
+      }
+    }
+  }
+  if (Array.isArray(body.messages)) {
+    for (const message of body.messages) {
+      if (message.role === "system" && typeof message.content === "string"
+        && Buffer.byteLength(message.content, "utf8") > 3000) {
+        return "System messages may contain at most 3000 UTF-8 bytes";
+      }
+    }
+  }
+}
 
 async function handleChatCompletion(
   body: ChatCompletionRequest,
