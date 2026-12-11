@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverCursorModels } from "../src/models";
 import { GetUsableModelsResponseSchema } from "../src/proto/agent_pb";
-import { modelWithReasoningEffort, normalizeMessageContent, startProxy, stopProxy } from "../src/proxy";
+import { normalizeMessageContent, resolveReasoningModel, startProxy, stopProxy } from "../src/proxy";
 
 const user = { role: "user", content: "hello" };
 const tool = (description: string) => ({
@@ -62,14 +62,29 @@ test("accepts inputs at the exact local limits", async () => {
 });
 
 
-test("preserves model IDs unless reasoning effort is explicit", () => {
-  expect(modelWithReasoningEffort("claude-4-sonnet", undefined)).toBe("claude-4-sonnet");
-  expect(modelWithReasoningEffort("gpt-4o", null)).toBe("gpt-4o");
-  expect(modelWithReasoningEffort("claude-sonnet-5", "high")).toBe("claude-sonnet-5-high");
-  expect(modelWithReasoningEffort("claude-sonnet-5-high", "high")).toBe("claude-sonnet-5-high");
-  expect(modelWithReasoningEffort("claude-sonnet-5-high", "low")).toBeNull();
-  expect(modelWithReasoningEffort("somehigh", "low")).toBe("somehigh-low");
-  expect(modelWithReasoningEffort("auto", "high")).toBeNull();
+test("resolves only the requested tier while preserving catalog modifiers", () => {
+  const catalog = [
+    "gpt-5.3-codex-high-fast",
+    "gpt-5.3-codex-high",
+    "claude-4.6-opus-max-thinking",
+    "gpt-5.4-mini-none",
+    "gpt-5.4-mini-low",
+    "gpt-5.4-mini-xhigh",
+    "gpt-5.1-codex-max",
+    "gpt-5.1-codex-max-fast",
+    "gpt-5.1-codex-max-high",
+  ];
+  expect(resolveReasoningModel("gpt-5.3-codex-fast", "high", catalog)).toBe("gpt-5.3-codex-high-fast");
+  expect(resolveReasoningModel("gpt-5.3-codex-high-fast", "high", catalog)).toBe("gpt-5.3-codex-high-fast");
+  expect(resolveReasoningModel("gpt-5.3-codex-high-fast", "low", catalog)).toBeNull();
+  expect(resolveReasoningModel("gpt-5.3-codex-low-fast", "low", catalog)).toBeNull();
+  expect(resolveReasoningModel("claude-4.6-opus-thinking", "max", catalog)).toBe("claude-4.6-opus-max-thinking");
+  expect(resolveReasoningModel("gpt-5.4-mini", "none", catalog)).toBe("gpt-5.4-mini-none");
+  expect(resolveReasoningModel("gpt-5.4-mini", "max", catalog)).toBeNull();
+  expect(resolveReasoningModel("gpt-5.4-mini-low", "none", catalog)).toBeNull();
+  expect(resolveReasoningModel("gpt-5.1-codex-max", "high", catalog)).toBe("gpt-5.1-codex-max-high");
+  expect(resolveReasoningModel("gpt-5.1-codex-max", "max", catalog)).toBeNull();
+  expect(resolveReasoningModel("gpt-5.1-codex-max-fast", "max", catalog)).toBeNull();
 });
 
 test("preserves structured text and rejects unsupported content", async () => {
@@ -119,7 +134,7 @@ test("returns the JSON error envelope for an asynchronous chat failure", async (
 
 test("reports unsupported effort before looking up credentials", async () => {
   const callsBefore = accessTokenCalls;
-  for (const model of ["auto", "fixture-low"]) {
+  for (const model of ["auto", "default"]) {
     const response = await request({ model, reasoning_effort: "high" });
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({
@@ -134,7 +149,7 @@ test("shares asynchronous discovery and reports unavailable efforts", async () =
   const originalPath = process.env.PATH;
   try {
     const payload = toBinary(GetUsableModelsResponseSchema, create(GetUsableModelsResponseSchema, {
-      models: [{ modelId: "fixture-high" }],
+      models: [{ modelId: "fixture-high" }, { modelId: "fixture-max-fast" }],
     }));
     const responsePath = join(directory, "response.bin");
     const curlPath = join(directory, "curl");
@@ -175,16 +190,20 @@ exit 1
     expect(await unsupported.json()).toMatchObject({
       error: { message: "Requested reasoning_effort is unavailable for this model" },
     });
-    const supported = await request({ model: "fixture", reasoning_effort: "high", messages: [] });
-    expect(supported.status).toBe(400);
-    expect(await supported.json()).toMatchObject({ error: { message: "No user message found" } });
+    for (const model of ["fixture-fast", "fixture-max-fast"]) {
+      const supported = await request({ model, reasoning_effort: "max", messages: [] });
+      expect(supported.status).toBe(400);
+      expect(await supported.json()).toMatchObject({ error: { message: "No user message found" } });
+    }
 
     await writeFile(curlPath, "#!/bin/sh\nexit 1\n");
-    const unavailable = await request({ model: "fixture", reasoning_effort: "high" });
-    expect(unavailable.status).toBe(503);
-    expect(await unavailable.json()).toMatchObject({
-      error: { message: "Could not verify a Cursor model for the requested reasoning_effort" },
-    });
+    for (const model of ["fixture", "fixture-high"]) {
+      const unavailable = await request({ model, reasoning_effort: "high" });
+      expect(unavailable.status).toBe(503);
+      expect(await unavailable.json()).toMatchObject({
+        error: { message: "Could not verify a Cursor model for the requested reasoning_effort" },
+      });
+    }
   } finally {
     useFixtureToken = false;
     process.env.PATH = originalPath;

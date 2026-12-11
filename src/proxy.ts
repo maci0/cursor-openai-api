@@ -281,7 +281,7 @@ export async function startProxy(
           const effort = rawBody.reasoning_effort;
           delete rawBody.reasoning_effort;
           const body = rawBody as unknown as ChatCompletionRequest;
-          if (effort !== undefined && effort !== null && !EFFORT_SUFFIX.has(effort)) {
+          if (effort != null && (typeof effort !== "string" || !REASONING_EFFORTS.has(effort))) {
             return Response.json(
               { error: { message: "Invalid reasoning_effort", type: "invalid_request_error" } },
               { status: 400 },
@@ -318,8 +318,7 @@ export async function startProxy(
             );
           }
 
-          const candidate = modelWithReasoningEffort(body.model, effort);
-          if (candidate === null) {
+          if (effort != null && (!body.model || body.model === "auto" || body.model === "default")) {
             return Response.json(
               { error: { message: "Requested reasoning_effort is unsupported for this model", type: "invalid_request_error" } },
               { status: 400 },
@@ -327,7 +326,7 @@ export async function startProxy(
           }
 
           const accessToken = await getAccessToken();
-          if (candidate !== body.model) {
+          if (effort != null) {
             const models = await discoverCursorModels(accessToken);
             if (models === null) {
               return Response.json(
@@ -335,7 +334,8 @@ export async function startProxy(
                 { status: 503 },
               );
             }
-            if (!models.some((model) => model.id === candidate)) {
+            const candidate = resolveReasoningModel(body.model, effort, models.map(({ id }) => id));
+            if (candidate === null) {
               return Response.json(
                 { error: { message: "Requested reasoning_effort is unavailable for this model", type: "invalid_request_error" } },
                 { status: 400 },
@@ -380,23 +380,27 @@ export function stopProxy(): void {
 
 // --- Chat Completion Handler ---
 
-const EFFORT_SUFFIX = new Map<unknown, string>([
-  ["none", "low"], ["low", "low"], ["medium", "medium"],
-  ["high", "high"], ["xhigh", "xhigh"], ["max", "xhigh"],
-]);
+const REASONING_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
+const MODEL_MODIFIERS = /(?:-(?:fast|thinking))+$/;
 
-const MODELS_WITHOUT_EFFORT = new Set([
-  "auto", "default", "composer-2.5", "gemini-3.1-pro", "gemini-3-flash",
-]);
+export function resolveReasoningModel(
+  model: string,
+  effort: string,
+  catalogIds: readonly string[],
+): string | null {
+  const modifiers = model.match(MODEL_MODIFIERS)?.[0] ?? "";
+  const stem = model.slice(0, model.length - modifiers.length);
+  const candidate = `${stem}-${effort}${modifiers}`;
+  if (catalogIds.includes(candidate)) return candidate;
 
-export function modelWithReasoningEffort(model: string, effort: unknown): string | null {
-  if (effort == null) return model;
-  const suffix = EFFORT_SUFFIX.get(effort);
-  if (!model || !suffix || MODELS_WITHOUT_EFFORT.has(model)) return null;
+  if (!stem.endsWith(`-${effort}`) || !catalogIds.includes(model)) return null;
 
-  const explicitSuffix = /-(low|medium|high|xhigh|max|none)$/.exec(model)?.[1];
-  if (explicitSuffix) return EFFORT_SUFFIX.get(explicitSuffix) === suffix ? model : null;
-  return `${model}-${suffix}`;
+  // A family name can itself end with an effort word, as in gpt-5.1-codex-max.
+  const prefix = `${stem}-`;
+  const hasEffortVariants = catalogIds.some((id) =>
+    id.startsWith(prefix) && REASONING_EFFORTS.has(id.slice(prefix.length).replace(MODEL_MODIFIERS, "")),
+  );
+  return hasEffortVariants ? null : model;
 }
 
 export function normalizeMessageContent(content: unknown): string | null | undefined {
