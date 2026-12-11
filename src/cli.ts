@@ -3,7 +3,7 @@
  *
  * Serves Cursor API as OpenAI-compatible endpoint with OAuth authentication.
  */
-import { login, logout, getStoredCredentials, isAuthenticated, refreshCursorToken, saveCredentials } from "./cli-auth";
+import { login, logout, getStoredCredentials, isAuthenticated, refreshCursorToken, saveCredentials, type StoredCredentials } from "./cli-auth";
 import { startProxy, stopProxy, getProxyPort } from "./proxy";
 import { getCursorModels } from "./models";
 import { getTokenExpiry } from "./auth";
@@ -91,17 +91,24 @@ async function cmdServe(port: number) {
   console.log(`   Models: http://localhost:${port}/v1/models`);
   console.log(`   Press Ctrl+C to stop.\n`);
 
+  let current: StoredCredentials = creds;
+  let pendingRefresh: Promise<void> | undefined;
   const getAccessToken = async (): Promise<string> => {
-    if (creds!.expires < Date.now()) {
-      try {
-        const refreshed = await refreshCursorToken(creds!.refresh);
-        saveCredentials(refreshed);
-        creds = { access: refreshed.access, refresh: refreshed.refresh, expires: refreshed.expires };
-      } catch {
-        console.error("⚠️  Token refresh failed. Returning stale token.");
-      }
+    if (current.expires < Date.now()) {
+      pendingRefresh ??= refreshCursorToken(current.refresh)
+        .then((refreshed) => {
+          saveCredentials(refreshed);
+          current = refreshed;
+        })
+        .catch(() => {
+          console.error("⚠️  Token refresh failed. Returning stale token.");
+        })
+        .finally(() => {
+          pendingRefresh = undefined;
+        });
+      await pendingRefresh;
     }
-    return creds!.access;
+    return current.access;
   };
 
   const proxyPort = await startProxy(getAccessToken, port);
@@ -164,12 +171,13 @@ async function main() {
       await cmdModels();
       break;
     case "serve": {
-      const argPort = parseInt(args[1] ?? "", 10);
-      const envPort = parseInt(process.env.PORT ?? "", 10);
-      const rawPort = argPort || envPort || PROXY_PORT;
-      const port = (!isNaN(rawPort) && rawPort >= 1 && rawPort <= 65535) ? rawPort : PROXY_PORT;
-      if (rawPort !== port) {
-        console.error(`Invalid port: ${args[1] ?? process.env.PORT}. Using default ${PROXY_PORT}.`);
+      const rawPort = args[1] ?? process.env.PORT;
+      const parsed = rawPort === undefined ? PROXY_PORT : Number(rawPort);
+      const valid = /^\d+$/.test(rawPort ?? String(PROXY_PORT)) && Number.isInteger(parsed)
+        && parsed >= 1 && parsed <= 65535;
+      const port = valid ? parsed : PROXY_PORT;
+      if (!valid) {
+        console.error(`Invalid port: ${rawPort}. Using default ${PROXY_PORT}.`);
       }
       await cmdServe(port);
       break;

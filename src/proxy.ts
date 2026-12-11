@@ -278,30 +278,32 @@ export async function startProxy(
           delete rawBody.prompt_cache_key;
           delete rawBody.stream_options;
 
-          // Map reasoning_effort → model variant suffix so callers can expose a
-          // single base model name (e.g. "claude-sonnet-5") and let effort level
-          // select the right Cursor variant (e.g. "claude-sonnet-5-high").
-          // Models that have no effort variants are passed through unchanged.
-          const effortSuffix: Record<string, string> = { none: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "xhigh" };
-          const noSuffixModels = new Set(["auto", "default", "composer-2.5", "gemini-3.1-pro", "gemini-3-flash"]);
-          const effort = (rawBody.reasoning_effort as string) ?? "high";
+          const effort = rawBody.reasoning_effort;
           delete rawBody.reasoning_effort;
           const body = rawBody as unknown as ChatCompletionRequest;
-          const base = body.model ?? "";
-          const hasSuffix = /(low|medium|high|xhigh|max|none)$/.test(base);
-          if (!hasSuffix && !noSuffixModels.has(base) && effortSuffix[effort]) {
-            body.model = `${base}-${effortSuffix[effort]}`;
+          if (effort !== undefined && effort !== null && !EFFORT_SUFFIX.has(effort)) {
+            return Response.json(
+              { error: { message: "Invalid reasoning_effort", type: "invalid_request_error" } },
+              { status: 400 },
+            );
           }
 
-          // Merge consecutive user messages — Cursor rejects back-to-back user turns
           if (Array.isArray(body.messages)) {
             const merged: typeof body.messages = [];
             for (const msg of body.messages) {
-              if (msg.role === "user" && merged.length > 0 && merged[merged.length - 1].role === "user") {
-                const last = merged[merged.length - 1];
-                last.content = (last.content ?? "") + "\n" + (msg.content ?? "");
+              const content = normalizeMessageContent(msg.content);
+              if (content === undefined) {
+                return Response.json(
+                  { error: { message: "Only text message content is supported", type: "invalid_request_error" } },
+                  { status: 400 },
+                );
+              }
+
+              const last = merged.at(-1);
+              if (msg.role === "user" && last?.role === "user") {
+                last.content = (last.content ?? "") + "\n" + (content ?? "");
               } else {
-                merged.push(msg);
+                merged.push({ ...msg, content });
               }
             }
             body.messages = merged;
@@ -317,7 +319,12 @@ export async function startProxy(
           }
 
           const accessToken = await getAccessToken();
-          return handleChatCompletion(body, accessToken);
+          const candidate = modelWithReasoningEffort(body.model, effort);
+          if (candidate !== body.model) {
+            const models = await getCursorModels(accessToken);
+            if (models.some((model) => model.id === candidate)) body.model = candidate;
+          }
+          return await handleChatCompletion(body, accessToken);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           return new Response(
@@ -353,6 +360,35 @@ export function stopProxy(): void {
 }
 
 // --- Chat Completion Handler ---
+
+const EFFORT_SUFFIX = new Map<unknown, string>([
+  ["none", "low"], ["low", "low"], ["medium", "medium"],
+  ["high", "high"], ["xhigh", "xhigh"], ["max", "xhigh"],
+]);
+
+const MODELS_WITHOUT_EFFORT = new Set([
+  "auto", "default", "composer-2.5", "gemini-3.1-pro", "gemini-3-flash",
+]);
+
+export function modelWithReasoningEffort(model: string, effort: unknown): string {
+  const suffix = EFFORT_SUFFIX.get(effort);
+  if (!model || !suffix || MODELS_WITHOUT_EFFORT.has(model)
+    || /-(low|medium|high|xhigh|max|none)$/.test(model)) return model;
+  return `${model}-${suffix}`;
+}
+
+export function normalizeMessageContent(content: unknown): string | null | undefined {
+  if (content == null) return null;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+
+  const text: string[] = [];
+  for (const part of content) {
+    if (part?.type !== "text" || typeof part.text !== "string") return undefined;
+    text.push(part.text);
+  }
+  return text.join("");
+}
 
 function getChatLimitError(body: ChatCompletionRequest): string | undefined {
   if (Array.isArray(body.tools)) {
