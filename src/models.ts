@@ -3,10 +3,11 @@
  * Uses curl for HTTP/2 transport (Bun's node:http2 is broken).
  * Falls back to a hardcoded list if the endpoint is unreachable.
  */
-import { execFileSync } from "node:child_process";
-import { writeFileSync, readFileSync, unlinkSync, existsSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { z } from "zod";
 import {
@@ -20,6 +21,8 @@ const GET_USABLE_MODELS_PATH = "/agent.v1.AgentService/GetUsableModels";
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 const DEFAULT_MAX_TOKENS = 64_000;
+const runFile = promisify(execFile);
+const pendingDiscovery = new Map<string, Promise<CursorModel[] | null>>();
 
 // --- Zod schemas for safe parsing of gRPC response ---
 
@@ -100,13 +103,22 @@ export async function fetchCursorUsableModels(
   }
 }
 
+/** Share concurrent discovery for the same credentials. */
+export function discoverCursorModels(apiKey: string): Promise<CursorModel[] | null> {
+  const pending = pendingDiscovery.get(apiKey);
+  if (pending) return pending;
+  const discovery = fetchCursorUsableModels({ apiKey }).finally(() => pendingDiscovery.delete(apiKey));
+  pendingDiscovery.set(apiKey, discovery);
+  return discovery;
+}
+
 /**
  * Get cursor models: try dynamic discovery, fall back to hardcoded list.
  */
 export async function getCursorModels(
   apiKey: string,
 ): Promise<CursorModel[]> {
-  const discovered = await fetchCursorUsableModels({ apiKey });
+  const discovered = await discoverCursorModels(apiKey);
   return discovered && discovered.length > 0 ? discovered : FALLBACK_MODELS;
 }
 
@@ -137,10 +149,11 @@ async function fetchViaHttp2(
   options: CursorModelDiscoveryOptions,
   timeoutMs: number,
 ): Promise<Uint8Array | null> {
-  const reqPath = join(tmpdir(), `cursor-req-${Date.now()}.bin`);
-  const respPath = join(tmpdir(), `cursor-resp-${Date.now()}.bin`);
+  const directory = await mkdtemp(join(tmpdir(), "cursor-models-"));
+  const reqPath = join(directory, "request.bin");
+  const respPath = join(directory, "response.bin");
   try {
-    writeFileSync(reqPath, body);
+    await writeFile(reqPath, body);
     const headers = buildRequestHeaders(options);
     const headerArgs = Object.entries(headers)
       .flatMap(([k, v]) => ["-H", `${k}: ${v}`]);
@@ -156,18 +169,11 @@ async function fetchViaHttp2(
       "-w", "%{http_code}",
       url,
     ];
-    const status = execFileSync("curl", args, {
-      timeout: timeoutMs + 2000,
-      stdio: ["pipe", "pipe", "pipe"],
-    }).toString().trim();
-    if (!status.startsWith("2")) return null;
-    if (!existsSync(respPath)) return null;
-    return new Uint8Array(readFileSync(respPath));
-  } catch {
-    return null;
+    const { stdout } = await runFile("curl", args, { timeout: timeoutMs + 2000 });
+    if (!stdout.trim().startsWith("2")) return null;
+    return await readFile(respPath);
   } finally {
-    try { unlinkSync(reqPath); } catch {}
-    try { unlinkSync(respPath); } catch {}
+    await rm(directory, { recursive: true, force: true }).catch(() => {});
   }
 }
 

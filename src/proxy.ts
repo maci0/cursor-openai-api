@@ -14,7 +14,7 @@
  * because Bun's node:http2 module is broken.
  */
 import { create, fromBinary, fromJson, type JsonValue, toBinary, toJson } from "@bufbuild/protobuf";
-import { getCursorModels } from "./models";
+import { discoverCursorModels, getCursorModels } from "./models";
 import { ValueSchema } from "@bufbuild/protobuf/wkt";
 import {
   AgentClientMessageSchema,
@@ -318,11 +318,30 @@ export async function startProxy(
             );
           }
 
-          const accessToken = await getAccessToken();
           const candidate = modelWithReasoningEffort(body.model, effort);
+          if (candidate === null) {
+            return Response.json(
+              { error: { message: "Requested reasoning_effort is unsupported for this model", type: "invalid_request_error" } },
+              { status: 400 },
+            );
+          }
+
+          const accessToken = await getAccessToken();
           if (candidate !== body.model) {
-            const models = await getCursorModels(accessToken);
-            if (models.some((model) => model.id === candidate)) body.model = candidate;
+            const models = await discoverCursorModels(accessToken);
+            if (models === null) {
+              return Response.json(
+                { error: { message: "Could not verify a Cursor model for the requested reasoning_effort", type: "server_error" } },
+                { status: 503 },
+              );
+            }
+            if (!models.some((model) => model.id === candidate)) {
+              return Response.json(
+                { error: { message: "Requested reasoning_effort is unavailable for this model", type: "invalid_request_error" } },
+                { status: 400 },
+              );
+            }
+            body.model = candidate;
           }
           return await handleChatCompletion(body, accessToken);
         } catch (err) {
@@ -370,10 +389,13 @@ const MODELS_WITHOUT_EFFORT = new Set([
   "auto", "default", "composer-2.5", "gemini-3.1-pro", "gemini-3-flash",
 ]);
 
-export function modelWithReasoningEffort(model: string, effort: unknown): string {
+export function modelWithReasoningEffort(model: string, effort: unknown): string | null {
+  if (effort == null) return model;
   const suffix = EFFORT_SUFFIX.get(effort);
-  if (!model || !suffix || MODELS_WITHOUT_EFFORT.has(model)
-    || /-(low|medium|high|xhigh|max|none)$/.test(model)) return model;
+  if (!model || !suffix || MODELS_WITHOUT_EFFORT.has(model)) return null;
+
+  const explicitSuffix = /-(low|medium|high|xhigh|max|none)$/.exec(model)?.[1];
+  if (explicitSuffix) return EFFORT_SUFFIX.get(explicitSuffix) === suffix ? model : null;
   return `${model}-${suffix}`;
 }
 

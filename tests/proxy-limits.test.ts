@@ -1,4 +1,10 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { create, toBinary } from "@bufbuild/protobuf";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { discoverCursorModels } from "../src/models";
+import { GetUsableModelsResponseSchema } from "../src/proto/agent_pb";
 import { modelWithReasoningEffort, normalizeMessageContent, startProxy, stopProxy } from "../src/proxy";
 
 const user = { role: "user", content: "hello" };
@@ -60,9 +66,10 @@ test("preserves model IDs unless reasoning effort is explicit", () => {
   expect(modelWithReasoningEffort("claude-4-sonnet", undefined)).toBe("claude-4-sonnet");
   expect(modelWithReasoningEffort("gpt-4o", null)).toBe("gpt-4o");
   expect(modelWithReasoningEffort("claude-sonnet-5", "high")).toBe("claude-sonnet-5-high");
-  expect(modelWithReasoningEffort("claude-sonnet-5-high", "low")).toBe("claude-sonnet-5-high");
+  expect(modelWithReasoningEffort("claude-sonnet-5-high", "high")).toBe("claude-sonnet-5-high");
+  expect(modelWithReasoningEffort("claude-sonnet-5-high", "low")).toBeNull();
   expect(modelWithReasoningEffort("somehigh", "low")).toBe("somehigh-low");
-  expect(modelWithReasoningEffort("auto", "high")).toBe("auto");
+  expect(modelWithReasoningEffort("auto", "high")).toBeNull();
 });
 
 test("preserves structured text and rejects unsupported content", async () => {
@@ -107,5 +114,80 @@ test("returns the JSON error envelope for an asynchronous chat failure", async (
     });
   } finally {
     useFixtureToken = false;
+  }
+});
+
+test("reports unsupported effort before looking up credentials", async () => {
+  const callsBefore = accessTokenCalls;
+  for (const model of ["auto", "fixture-low"]) {
+    const response = await request({ model, reasoning_effort: "high" });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { message: "Requested reasoning_effort is unsupported for this model" },
+    });
+  }
+  expect(accessTokenCalls).toBe(callsBefore);
+});
+
+test("shares asynchronous discovery and reports unavailable efforts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "cursor-test-"));
+  const originalPath = process.env.PATH;
+  try {
+    const payload = toBinary(GetUsableModelsResponseSchema, create(GetUsableModelsResponseSchema, {
+      models: [{ modelId: "fixture-high" }],
+    }));
+    const responsePath = join(directory, "response.bin");
+    const curlPath = join(directory, "curl");
+    const releasePath = join(directory, "release");
+    await writeFile(responsePath, payload);
+    await writeFile(curlPath, `#!/bin/sh
+fixture_dir=$(dirname "$0")
+attempts=0
+while [ ! -e "$fixture_dir/release" ] && [ "$attempts" -lt 100 ]; do
+  sleep 0.02
+  attempts=$((attempts + 1))
+done
+[ -e "$fixture_dir/release" ] || exit 1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    cp "$fixture_dir/response.bin" "$2"
+    printf 200
+    exit
+  fi
+  shift
+done
+exit 1
+`, { mode: 0o700 });
+    process.env.PATH = `${directory}:${originalPath}`;
+    useFixtureToken = true;
+
+    const pending = discoverCursorModels("local-fixture-token");
+    expect(discoverCursorModels("local-fixture-token")).toBe(pending);
+    let discovered = false;
+    void pending.then(() => { discovered = true; });
+
+    const unrelated = await request({ reasoning_effort: "invalid" });
+    expect(unrelated.status).toBe(400);
+    expect(discovered).toBe(false);
+    await writeFile(releasePath, "");
+    const unsupported = await request({ model: "fixture", reasoning_effort: "low" });
+    expect(unsupported.status).toBe(400);
+    expect(await unsupported.json()).toMatchObject({
+      error: { message: "Requested reasoning_effort is unavailable for this model" },
+    });
+    const supported = await request({ model: "fixture", reasoning_effort: "high", messages: [] });
+    expect(supported.status).toBe(400);
+    expect(await supported.json()).toMatchObject({ error: { message: "No user message found" } });
+
+    await writeFile(curlPath, "#!/bin/sh\nexit 1\n");
+    const unavailable = await request({ model: "fixture", reasoning_effort: "high" });
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toMatchObject({
+      error: { message: "Could not verify a Cursor model for the requested reasoning_effort" },
+    });
+  } finally {
+    useFixtureToken = false;
+    process.env.PATH = originalPath;
+    await rm(directory, { recursive: true, force: true });
   }
 });
