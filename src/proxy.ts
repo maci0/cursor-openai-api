@@ -391,16 +391,15 @@ export function resolveReasoningModel(
   const modifiers = model.match(MODEL_MODIFIERS)?.[0] ?? "";
   const stem = model.slice(0, model.length - modifiers.length);
   const candidate = `${stem}-${effort}${modifiers}`;
-  if (catalogIds.includes(candidate)) return candidate;
-
-  if (!stem.endsWith(`-${effort}`) || !catalogIds.includes(model)) return null;
+  const match = catalogIds.includes(candidate) ? candidate : model;
+  if (match === model && (!stem.endsWith(`-${effort}`) || !catalogIds.includes(model))) return null;
 
   // A family name can itself end with an effort word, as in gpt-5.1-codex-max.
-  const prefix = `${stem}-`;
+  const prefix = `${match.replace(MODEL_MODIFIERS, "")}-`;
   const hasEffortVariants = catalogIds.some((id) =>
     id.startsWith(prefix) && REASONING_EFFORTS.has(id.slice(prefix.length).replace(MODEL_MODIFIERS, "")),
   );
-  return hasEffortVariants ? null : model;
+  return hasEffortVariants ? null : match;
 }
 
 export function normalizeMessageContent(content: unknown): string | null | undefined {

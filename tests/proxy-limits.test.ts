@@ -83,6 +83,8 @@ test("resolves only the requested tier while preserving catalog modifiers", () =
   expect(resolveReasoningModel("gpt-5.4-mini", "max", catalog)).toBeNull();
   expect(resolveReasoningModel("gpt-5.4-mini-low", "none", catalog)).toBeNull();
   expect(resolveReasoningModel("gpt-5.1-codex-max", "high", catalog)).toBe("gpt-5.1-codex-max-high");
+  expect(resolveReasoningModel("gpt-5.1-codex", "max", catalog)).toBeNull();
+  expect(resolveReasoningModel("gpt-5.1-codex-fast", "max", catalog)).toBeNull();
   expect(resolveReasoningModel("gpt-5.1-codex-max", "max", catalog)).toBeNull();
   expect(resolveReasoningModel("gpt-5.1-codex-max-fast", "max", catalog)).toBeNull();
 });
